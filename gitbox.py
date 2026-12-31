@@ -1,5 +1,5 @@
 """GitBox: локальный мини-GitHub. Только стандартная библиотека Python."""
-import io, struct, zipfile, math, hashlib, html, json, os, re, secrets, shutil, subprocess, textwrap, threading, time
+import ctypes, io, struct, zipfile, math, hashlib, html, json, os, re, secrets, shutil, subprocess, textwrap, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -9,6 +9,91 @@ TOKEN = secrets.token_hex(16)
 LOCK = threading.Lock()
 SHELL = '/system/bin/sh' if os.path.exists('/system/bin/sh') else 'sh'
 WORKFLOW = 'name: build\non: commit\njobs:\n  build:\n    steps:\n      - name: Список файлов\n        run: ls -R\n'
+
+
+RUST = r'''
+use std::ffi::{c_char, CStr};
+use std::io::Read;
+
+fn frac(x: f64) -> u32 { (x.fract() * 4294967296.0) as u32 }
+
+fn block(h: &mut [u32], k: &[u32], b: &[u8]) {
+    let mut w = [0u32; 64];
+    for i in 0..64 {
+        w[i] = if i < 16 {
+            u32::from_be_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]])
+        } else {
+            let (x, y) = (w[i - 15], w[i - 2]);
+            w[i - 16].wrapping_add(x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3))
+                .wrapping_add(w[i - 7])
+                .wrapping_add(y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10))
+        };
+    }
+    let mut v = [0u32; 8];
+    v.copy_from_slice(h);
+    for i in 0..64 {
+        let [a, b, c, d, e, f, g, last] = v;
+        let t1 = last.wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25))
+            .wrapping_add((e & f) ^ (!e & g)).wrapping_add(k[i]).wrapping_add(w[i]);
+        let t2 = (a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22))
+            .wrapping_add((a & b) ^ (a & c) ^ (b & c));
+        v = [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g];
+    }
+    for i in 0..8 { h[i] = h[i].wrapping_add(v[i]); }
+}
+
+fn sha(mut r: std::fs::File) -> std::io::Result<String> {
+    let p: Vec<u32> = (2u32..).filter(|n| (2..*n).all(|d| n % d != 0)).take(64).collect();
+    let k: Vec<u32> = p.iter().map(|&n| frac((n as f64).cbrt())).collect();
+    let mut h: Vec<u32> = p[..8].iter().map(|&n| frac((n as f64).sqrt())).collect();
+    let mut buf = vec![0u8; 65536];
+    let mut rest: Vec<u8> = Vec::new();
+    let mut len = 0u64;
+    loop {
+        let n = r.read(&mut buf)?;
+        if n == 0 { break; }
+        len += n as u64;
+        rest.extend_from_slice(&buf[..n]);
+        let full = rest.len() / 64 * 64;
+        for b in rest[..full].chunks(64) { block(&mut h, &k, b); }
+        rest.drain(..full);
+    }
+    rest.push(0x80);
+    while rest.len() % 64 != 56 { rest.push(0); }
+    rest.extend_from_slice(&(len * 8).to_be_bytes());
+    for b in rest.chunks(64) { block(&mut h, &k, b); }
+    Ok(h.iter().map(|x| format!("{:08x}", x)).collect())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gb_sha256(path: *const c_char, out: *mut u8) -> i32 {
+    let result = CStr::from_ptr(path).to_str().ok()
+        .and_then(|p| std::fs::File::open(p).ok())
+        .and_then(|f| sha(f).ok());
+    match result {
+        Some(s) => { std::ptr::copy_nonoverlapping(s.as_ptr(), out, 64); 0 }
+        None => 1,
+    }
+}
+'''
+
+try:
+    CORE = ctypes.CDLL(os.environ.get('GITBOX_CORE', 'libgitbox_core.so'))
+except OSError:
+    CORE = None
+
+
+def sha256_file(path):
+    if CORE:
+        out = ctypes.create_string_buffer(64)
+        if CORE.gb_sha256(os.fsencode(path), out):
+            raise OSError('Не удалось прочитать файл')
+        return out.raw.decode()
+    digest = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(65536), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def E(s):
@@ -74,11 +159,7 @@ def commit(repo, message):
             src = os.path.join(folder, n)
             if os.path.islink(src):
                 continue
-            digest = hashlib.sha256()
-            with open(src, 'rb') as f:
-                for chunk in iter(lambda: f.read(65536), b''):
-                    digest.update(chunk)
-            h = digest.hexdigest()
+            h = sha256_file(src)
             files[os.path.relpath(src, base)] = h
             if not os.path.exists(os.path.join(objects, h)):
                 shutil.copyfile(src, os.path.join(objects, h))
@@ -266,7 +347,7 @@ def releases(repo):
                      f'<a class="r" href="{E("gb://save?" + urlencode(dict(f=apk)))}">Скачать APK</a>'
                      + danger('/delrel', 'Удалить релиз', r=repo, p=tag) + '</div>')
     used = sum(os.path.getsize(os.path.join(a, n)) for d in cache_dirs() for a, _, ns in os.walk(d) for n in ns)
-    return page(repo, (body or '<p class="m">Релизов пока нет</p>') + form('/clear', '', f'Очистить кэш ({used} байт)', r=repo))
+    return page(repo, (body or '<p class="m">Релизов пока нет</p>') + form('/clear', '', f'Очистить кэш ({used} байт)', r=repo), 'releases')
 
 
 def html_form(repo):
@@ -279,16 +360,21 @@ def html_form(repo):
     for key, label in (('full', 'Полный экран'), ('js', 'JavaScript'), ('net', 'Сеть')):
         fields += f'<label class="r"><input type="checkbox" name="{key}" style="width:auto" {"checked" if key == "js" else ""}> {label}</label>'
     return page(repo, '<p class="m">Сначала добавьте в Code файлы или ZIP с index.html. Свой значок: icon.png в корне.</p>'
-                + form('/html', fields, 'Собрать APK', r=repo))
+                + form('/html', fields, 'Собрать APK', r=repo), 'html')
 
 
-CSS = """*{box-sizing:border-box}body{margin:0;background:#000;color:#fff;font:15px sans-serif}
-a{color:#fff;text-decoration:none}header,nav{display:flex;gap:12px;padding:12px;border-bottom:1px solid #1f1f1f;align-items:center}
-nav a{padding:4px 10px}main{padding:12px}.c{background:#0a0a0a;border:1px solid #1f1f1f;border-radius:6px;padding:12px;margin-bottom:10px}
-.r{display:block;padding:10px 0;border-bottom:1px solid #1f1f1f}.m{color:#8a8a8a}
-select,input,textarea,button{width:100%;margin-top:8px;padding:10px;background:#000;color:#fff;border:1px solid #1f1f1f;border-radius:6px}
-textarea{height:60vh;font:13px monospace;white-space:pre;overflow:auto}button{background:#2ea043;font-weight:bold}
-.d{background:#0a0a0a;color:#f85149}pre{overflow:auto;max-height:300px}"""
+CSS = """*{box-sizing:border-box}body{margin:0;background:#000;color:#fff;font:14px/1.5 Roboto,sans-serif}
+a{color:#fff;text-decoration:none}svg{vertical-align:-3px;flex:none}
+header{display:flex;gap:10px;align-items:center;padding:12px;background:#0a0a0a}
+nav{display:flex;overflow-x:auto;background:#0a0a0a;border-bottom:1px solid #1f1f1f}
+nav a{display:flex;gap:6px;align-items:center;padding:10px 12px;white-space:nowrap;border-bottom:2px solid transparent}
+nav a.on{border-color:#f78166;font-weight:600}main{padding:12px}
+.c{background:#0a0a0a;border:1px solid #1f1f1f;border-radius:6px;margin-bottom:12px;padding:0 12px}
+.r{display:flex;gap:10px;align-items:center;padding:10px 0;border-bottom:1px solid #1f1f1f}.c>:last-child{border:0}
+.m{color:#8a8a8a}summary{padding:10px 0;cursor:pointer}
+input,select,textarea,button{width:100%;margin-bottom:8px;padding:8px 12px;background:#000;color:#fff;border:1px solid #1f1f1f;border-radius:6px;font:inherit}
+textarea{height:60vh;font:12px monospace;white-space:pre;overflow:auto}button{background:#2ea043;font-weight:600}
+.d{background:#0a0a0a;color:#f85149}pre{overflow:auto;max-height:300px;font-size:12px}"""
 
 JS = """async function up(el,r,p){for(const f of el.files){const q=new URLSearchParams({r:r,p:p,n:f.name});
 const x=await fetch('/up?'+q,{method:'POST',body:f});if(!x.ok)alert('Не загружен: '+f.name)}location.reload()}"""
@@ -308,26 +394,51 @@ def link(path, **q):
     return E(path + '?' + urlencode(q))
 
 
-def page(repo, body):
+ICONS = dict(
+    repo='M3 14V3a1 1 0 011-1h9v12H4a1 1 0 010-3h9', dir='M1 3h5l2 2h7v8H1z',
+    file='M3 1h7l3 3v11H3zM10 1v3h3', code='M5 4L1 8l4 4M11 4l4 4-4 4', play='M5 3l8 5-8 5z',
+    tag='M2 2h6l6 6-6 6-6-6zM5 5h.5', box='M8 1l6 3v8l-6 3-6-3V4zM2 4l6 3 6-3M8 7v8',
+    ok='M2 8l4 4 8-8', no='M3 3l10 10M13 3L3 13', plus='M8 2v12M2 8h12', back='M10 3L5 8l5 5')
+LOGO = ('<svg width="32" height="32" viewBox="22 22 64 64"><circle cx="54" cy="54" r="32" fill="#fff"/>'
+        '<path fill="#000" d="M37 49l-6-10 17 5 6 5 6-5 17-5-6 10v24H37z"/></svg>')
+
+
+def svg(name, color='#8a8a8a'):
+    return (f'<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="{color}" '
+            f'stroke-width="1.5" stroke-linejoin="round"><path d="{ICONS[name]}"/></svg>')
+
+
+def mark(ok):
+    return svg('ok', '#2ea043') if ok else svg('no', '#f85149')
+
+
+def page(repo, body, tab='code'):
     tabs = ''
     if repo:
-        tabs = f'<nav><a href="{link("/code", r=repo)}">Code</a><a href="{link("/runs", r=repo)}">Workflows</a><a href="{link("/releases", r=repo)}">Releases</a><a href="{link("/html", r=repo)}">HTML to APK</a></nav>'
-    return (f'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
-            f'<style>{CSS}</style><script>{JS}</script><header><a href="/">☰</a><b>GitBox</b>'
-            f'<span class="m">{E(repo)}</span><a href="/" style="margin-left:auto">＋</a></header>{tabs}<main>{body}</main>')
+        items = (('code', 'code', 'Code'), ('runs', 'play', 'Workflows'),
+                 ('releases', 'tag', 'Releases'), ('html', 'box', 'HTML to APK'))
+        tabs = '<nav>' + ''.join(
+            f'<a class="{"on" if tab == key else ""}" href="{link("/" + key, r=repo)}">{svg(ico)}{label}</a>'
+            for key, ico, label in items) + '</nav>'
+    return (f'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<style>{CSS}</style><script>{JS}</script><header><a href="/">{LOGO}</a>'
+            f'<b>{E(repo) or "GitBox"}</b><a href="/" style="margin-left:auto">{svg("plus", "#fff")}</a></header>'
+            f'{tabs}<main>{body}</main>')
 
 
 def home():
     names = sorted(os.listdir(os.path.join(ROOT, 'repos')))
-    rows = ''.join(f'<a class="r" href="{link("/code", r=n)}">📦 {E(n)}</a>' for n in names)
-    field = '<input name="name" placeholder="Новый репозиторий" required>'
-    return page('', f'<div class="c">{rows or "Создайте первый репозиторий"}</div>' + form('/new', field, 'Создать'))
+    rows = ''.join(f'<a class="r" href="{link("/code", r=n)}">{svg("repo")}<b>{E(n)}</b></a>' for n in names)
+    field = '<input name="name" placeholder="Имя репозитория" required>'
+    return page('', f'<div class="c">{rows or "<p class=m>Создайте первый репозиторий</p>"}</div>'
+                + form('/new', field, 'New repository')
+                + f'<p class="m">Ядро хэшей: {"Rust" if CORE else "Python (Rust не загружен)"}</p>')
 
 
 def code(repo, rel):
     base = repo_dir(repo)
     path = inside(base, rel)
-    up = f'<a class="r" href="{link("/code", r=repo, p=os.path.dirname(rel))}">⬅ ..</a>' if rel else ''
+    up = f'<a class="r" href="{link("/code", r=repo, p=os.path.dirname(rel))}">{svg("back")}..</a>' if rel else ''
     if os.path.isfile(path):
         try:
             if os.path.getsize(path) > 1_000_000:
@@ -342,14 +453,15 @@ def code(repo, rel):
     names = sorted(os.listdir(path), key=lambda n: (not os.path.isdir(os.path.join(path, n)),
                                                   not n.startswith('.'), n.lower()))
     for n in names:
-        icon = '📁' if os.path.isdir(os.path.join(path, n)) else '📄'
-        rows += f'<a class="r" href="{link("/code", r=repo, p=os.path.join(rel, n))}">{icon} {E(n)}</a>'
+        kind = 'dir' if os.path.isdir(os.path.join(path, n)) else 'file'
+        rows += f'<a class="r" href="{link("/code", r=repo, p=os.path.join(rel, n))}">{svg(kind)}{E(n)}</a>'
     args = E(json.dumps(repo) + ',' + json.dumps(rel))
     body = (f'<div class="c">{up}{rows or "<p class=m>Пусто</p>"}</div>'
-            + form('/mk', '<input name="n" placeholder="новый файл или папка/файл" required>', 'Создать файл', r=repo, p=rel)
-            + f'<div class="c">Добавить файлы<input type="file" multiple onchange="up(this,{args})"></div>'
-            + form('/wf', '', 'Создать workflow', r=repo)
-            + form('/commit', '<input name="msg" placeholder="Сообщение коммита" required>', 'Commit changes', r=repo))
+            + '<details class="c"><summary>Add file</summary>'
+            + form('/mk', '<input name="n" placeholder="файл или папка/файл" required>', 'Create new file', r=repo, p=rel)
+            + f'<p class="m">Upload files (можно ZIP)</p><input type="file" multiple onchange="up(this,{args})">'
+            + form('/wf', '', 'Create workflow', r=repo) + '</details>'
+            + form('/commit', '<input name="msg" placeholder="Commit message" required>', 'Commit changes', r=repo))
     if rel:
         body += danger('/del', 'Удалить папку', r=repo, p=rel)
     else:
@@ -364,12 +476,12 @@ def runs(repo):
     for n in sorted(os.listdir(folder) if os.path.isdir(folder) else [], reverse=True):
         with open(os.path.join(folder, n), encoding='utf-8') as f:
             run = json.load(f)
-        steps = ''.join(f'<details><summary>{"✅" if s["ok"] else "❌"} {E(s["name"])} ({s["sec"]} с)</summary>'
+        steps = ''.join(f'<details><summary>{mark(s["ok"])} {E(s["name"])} ({s["sec"]} с)</summary>'
                         f'<pre>{E(s["log"])}</pre></details>' for s in run['steps'])
-        body += (f'<div class="c">{"✅" if run["ok"] else "❌"} <b>{E(run["message"])}</b>'
+        body += (f'<div class="c">{mark(run["ok"])} <b>{E(run["message"])}</b>'
                  f'<p class="m">#{run["id"]}, {run["time"]}, файлов: {len(run["files"])}</p>'
                  f'{steps or "<p class=m>Нет шагов workflow</p>"}</div>')
-    return page(repo, body or '<p class="m">Запусков пока нет. Сделайте коммит.</p>')
+    return page(repo, body or '<p class="m">Запусков пока нет. Сделайте коммит.</p>', 'runs')
 
 
 def action(path, f):
