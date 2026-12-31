@@ -1,0 +1,262 @@
+name: Build GitBox APK
+on: [push, workflow_dispatch]
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - uses: actions/cache@v4
+        with: { path: ~/.android/debug.keystore, key: gitbox-debug-key }
+
+      - name: Generate Android project
+        run: |
+          M=p/app/src/main
+          mkdir -p $M/python $M/java/com/gitbox/app $M/res/drawable
+          cp gitbox.py $M/python/
+
+          cat > p/settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app', ':tpl'
+          EOF
+
+          cat > p/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+              id 'com.chaquo.python' version '16.1.0' apply false
+          }
+          EOF
+
+          cat > p/app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+              id 'com.chaquo.python'
+          }
+          android {
+              namespace 'com.gitbox.app'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.gitbox.app'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+                  ndk { abiFilters 'arm64-v8a' }
+              }
+          }
+          chaquopy { defaultConfig { version = '3.11' } }
+          dependencies { implementation 'androidx.core:core:1.13.1' }
+          EOF
+
+          cat > $M/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+              <application android:label="GitBox" android:icon="@drawable/icon"
+                  android:usesCleartextTraffic="true" android:allowBackup="false"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <provider android:name="androidx.core.content.FileProvider" android:authorities="com.gitbox.app.files"
+                      android:exported="false" android:grantUriPermissions="true">
+                      <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/paths"/>
+                  </provider>
+              </application>
+          </manifest>
+          EOF
+
+          cat > $M/res/drawable/icon.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#000000" android:pathData="M0,0h108v108h-108z"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M22,54a32,32 0,1 0,64 0a32,32 0,1 0,-64 0z"/>
+              <path android:fillColor="#000000" android:pathData="M37,49l-6,-10 17,5 6,5 6,-5 17,-5 -6,10v24h-34z"/>
+          </vector>
+          EOF
+
+          cat > $M/java/com/gitbox/app/MainActivity.java <<'EOF'
+          package com.gitbox.app;
+
+          import android.app.Activity;
+          import java.io.*;
+          import java.nio.file.*;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.webkit.*;
+          import com.chaquo.python.Python;
+          import com.chaquo.python.android.AndroidPlatform;
+
+          public class MainActivity extends Activity {
+              private WebView web;
+              private ValueCallback<Uri[]> picker;
+              private File saving;
+
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  if (!Python.isStarted()) Python.start(new AndroidPlatform(this));
+                  try (InputStream in = getAssets().open("tpl.apk")) {
+                      Files.copy(in, new File(getFilesDir(), "tpl.apk").toPath(), StandardCopyOption.REPLACE_EXISTING);
+                  } catch (IOException e) { throw new RuntimeException(e); }
+                  String url = Python.getInstance().getModule("gitbox")
+                          .callAttr("start", getFilesDir().getAbsolutePath()).toString();
+                  web = new WebView(this);
+                  web.getSettings().setJavaScriptEnabled(true);
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                          Uri u = r.getUrl();
+                          if (!"gb".equals(u.getScheme())) return false;
+                          File f = new File(u.getQueryParameter("f"));
+                          String apk = "application/vnd.android.package-archive";
+                          if ("install".equals(u.getHost())) {
+                              Uri c = androidx.core.content.FileProvider.getUriForFile(MainActivity.this, "com.gitbox.app.files", f);
+                              startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(c, apk)
+                                      .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+                          } else {
+                              saving = f;
+                              startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType(apk)
+                                      .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, "app.apk"), 2);
+                          }
+                          return true;
+                      }
+                  });
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override public boolean onShowFileChooser(WebView v,
+                              ValueCallback<Uri[]> cb, FileChooserParams params) {
+                          picker = cb;
+                          Intent i = params.createIntent();
+                          i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                          startActivityForResult(i, 1);
+                          return true;
+                      }
+                  });
+                  setContentView(web);
+                  web.loadUrl(url);
+              }
+
+              @Override protected void onActivityResult(int req, int res, Intent data) {
+                  if (req == 2) {
+                      if (res == RESULT_OK && data != null && saving != null)
+                          try (OutputStream out = getContentResolver().openOutputStream(data.getData())) {
+                              Files.copy(saving.toPath(), out);
+                          } catch (IOException e) {
+                              android.widget.Toast.makeText(this, e.toString(), android.widget.Toast.LENGTH_LONG).show();
+                          }
+                      return;
+                  }
+                  if (picker == null) return;
+                  Uri[] uris = null;
+                  if (res == RESULT_OK && data != null) {
+                      if (data.getClipData() != null) {
+                          uris = new Uri[data.getClipData().getItemCount()];
+                          for (int i = 0; i < uris.length; i++)
+                              uris[i] = data.getClipData().getItemAt(i).getUri();
+                      } else if (data.getData() != null) {
+                          uris = new Uri[] { data.getData() };
+                      }
+                  }
+                  picker.onReceiveValue(uris);
+                  picker = null;
+              }
+
+              @Override public void onBackPressed() {
+                  if (web.canGoBack()) web.goBack(); else super.onBackPressed();
+              }
+          }
+          EOF
+
+      - name: Generate HTML template app
+        run: |
+          T=p/tpl/src/main
+          mkdir -p $T/java/com/gitbox/tpl $T/res/drawable-nodpi p/app/src/main/res/xml p/app/src/main/assets
+          echo 'android.useAndroidX=true' > p/gradle.properties
+          echo '<paths><files-path name="r" path="gitbox/releases/"/></paths>' > p/app/src/main/res/xml/paths.xml
+          python - <<'EOF'
+          import struct, zlib
+          c = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
+          png = b'\x89PNG\r\n\x1a\n' + c(b'IHDR', struct.pack('>IIBBBBB', 96, 96, 8, 0, 0, 0, 0))
+          png += c(b'IDAT', zlib.compress((b'\0' + b'\xff' * 96) * 96)) + c(b'IEND', b'')
+          open('p/tpl/src/main/res/drawable-nodpi/icon.png', 'wb').write(png)
+          EOF
+          cat > p/tpl/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.gitbox.tpl'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'gb.tpl.pkg'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 7777
+                  versionName 'GBVER'
+              }
+          }
+          EOF
+          cat > $T/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application android:label="GBLABEL" android:icon="@drawable/icon"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name="com.gitbox.tpl.Main" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > $T/java/com/gitbox/tpl/Main.java <<'EOF'
+          package com.gitbox.tpl;
+
+          import android.webkit.*;
+
+          public class Main extends android.app.Activity {
+              @Override protected void onCreate(android.os.Bundle state) {
+                  super.onCreate(state);
+                  try {
+                      org.json.JSONObject c = new org.json.JSONObject(new java.util.Scanner(
+                              getAssets().open("config.json"), "UTF-8").useDelimiter("\\A").next());
+                      String o = c.getString("orientation");
+                      setRequestedOrientation(o.equals("portrait") ? 1 : o.equals("landscape") ? 0 : -1);
+                      WebView w = new WebView(this);
+                      w.getSettings().setJavaScriptEnabled(c.getBoolean("js"));
+                      w.getSettings().setDomStorageEnabled(true);
+                      w.getSettings().setAllowFileAccess(true);
+                      w.getSettings().setBlockNetworkLoads(!c.getBoolean("net"));
+                      w.setWebViewClient(new WebViewClient());
+                      w.setWebChromeClient(new WebChromeClient());
+                      setContentView(w);
+                      if (c.getBoolean("full")) getWindow().getDecorView().setSystemUiVisibility(0x1706);
+                      w.loadUrl("file:///android_asset/www/index.html");
+                  } catch (Exception e) { throw new RuntimeException(e); }
+              }
+          }
+          EOF
+
+      - name: Build template
+        run: |
+          gradle -p p :tpl:assembleRelease --no-daemon
+          cp p/tpl/build/outputs/apk/release/tpl-release-unsigned.apk p/app/src/main/assets/tpl.apk
+
+      - name: Build APK
+        run: gradle -p p :app:assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gitbox-apk
+          path: p/app/build/outputs/apk/debug/app-debug.apk
